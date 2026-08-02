@@ -1,5 +1,16 @@
 """
-render_webhook.py — Creatomate replacement, exposed as a webhook.
+render_webhook.py — Creatomate replacement, exposed as a webhook. Also now hosts
+a Higgsfield generation proxy so Make never has to call Higgsfield's API directly.
+
+POST /generate
+Body (JSON): { "prompt": "...", "aspect_ratio": "16:9", "duration": 5 }
+Response: { "video_url": "https://...", "thumbnail_url": "https://..." }
+Uses Higgsfield's own official Python SDK (higgsfield_client) under the hood, so
+Make only ever talks to this one endpoint — this service owns all the
+Higgsfield-specific request/response handling, using code Higgsfield itself
+maintains rather than a hand-reconstructed raw HTTP call. Requires HF_API_KEY and
+HF_API_SECRET (or a combined HF_KEY) set as environment variables on Render —
+set these directly in the Render dashboard, never in code or committed to the repo.
 
 POST /render
 Body (JSON): either
@@ -41,11 +52,48 @@ import tempfile
 import uuid
 from typing import List, Optional
 
+import higgsfield_client
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import Response
 from pydantic import BaseModel, model_validator
 
 app = FastAPI()
+
+# Longer timeout than the SDK's own 90s default — a single Kling 3.0 clip
+# (up to 15s, with native audio) can take a while, especially under load.
+_higgsfield = higgsfield_client.SyncClient(timeout=280.0)
+
+
+class GenerateRequest(BaseModel):
+    prompt: str
+    aspect_ratio: str = "16:9"
+    duration: int = 5
+
+
+@app.post("/generate")
+def generate(req: GenerateRequest):
+    try:
+        result = _higgsfield.subscribe(
+            "kling3_0",
+            arguments={
+                "prompt": req.prompt,
+                "aspect_ratio": req.aspect_ratio,
+                "duration": req.duration,
+            },
+        )
+    except higgsfield_client.HiggsfieldClientError as e:
+        raise HTTPException(status_code=502, detail=f"Higgsfield generation failed: {e}")
+
+    if result.get("status") != "completed" or not result.get("result_url"):
+        raise HTTPException(
+            status_code=502,
+            detail=f"Higgsfield job did not complete successfully: {result}",
+        )
+
+    return {
+        "video_url": result["result_url"],
+        "thumbnail_url": result.get("thumbnail_url"),
+    }
 
 
 class RenderRequest(BaseModel):
